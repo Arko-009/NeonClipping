@@ -91,6 +91,26 @@ def publish_container(container_id, ig_user_id, token, item):
             elif "expired" in err_lower:
                 print(f"[Dispatcher] Container expired. Skipping.")
                 return True
+            try:
+                st_res = requests.get(
+                    f"{GRAPH_API_BASE}/{container_id}",
+                    params={"fields": "status_code,status", "access_token": token},
+                    timeout=15,
+                )
+                if st_res.status_code == 200:
+                    st_data = st_res.json()
+                    sc = str(st_data.get("status_code") or "").upper()
+                    if sc == "PUBLISHED":
+                        print(f"[Dispatcher] Container {container_id} already PUBLISHED. Removing from queue.")
+                        return True
+                    if sc in ("ERROR", "EXPIRED"):
+                        print(f"[Dispatcher] Container {container_id} terminal status {sc} ({st_data.get('status')}). Removing from queue.")
+                        return True
+                elif st_res.status_code == 400 and "does not exist" in st_res.text.lower():
+                    print(f"[Dispatcher] Container {container_id} no longer exists on Meta. Removing from queue.")
+                    return True
+            except Exception as st_err:
+                print(f"[Dispatcher] Status check failed for {container_id}: {st_err}")
             return False
     except Exception as e:
         print(f"[Dispatcher] Exception publishing container {container_id}: {e}")
@@ -146,6 +166,7 @@ def main():
     print(f"Target Account: {ig_user_id}")
     print("=======================================================")
 
+    retry_counts = {}
     while True:
         if time.time() - start_time > 30:
             subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=str(ROOT), capture_output=True, timeout=20)
@@ -158,19 +179,28 @@ def main():
 
         # 1. Process any due clips immediately
         due_items = [x for x in queue if x.get("scheduled_at", 0) <= now]
+        had_transient_failure = False
         if due_items:
-            successful_cids = set()
+            remove_cids = set()
             for item in due_items:
                 cid = item.get("container_id")
                 if cid:
                     ok = publish_container(cid, ig_user_id, token, item)
                     if ok:
-                        successful_cids.add(cid)
+                        remove_cids.add(cid)
+                        retry_counts.pop(cid, None)
                     else:
-                        print(f"[Dispatcher] ⚠️ Failed to publish container {cid}. Keeping in queue for retry.")
-            if successful_cids:
-                queue = [x for x in queue if x.get("container_id") not in successful_cids]
-                save_and_push_queue(queue, f"auto-published {len(successful_cids)} Reel(s) [skip ci]", removed_cids=successful_cids)
+                        retry_counts[cid] = retry_counts.get(cid, 0) + 1
+                        if retry_counts[cid] >= 5:
+                            print(f"[Dispatcher] Dropping unrecoverable container {cid} after 5 failed retries.")
+                            remove_cids.add(cid)
+                            retry_counts.pop(cid, None)
+                        else:
+                            had_transient_failure = True
+                            print(f"[Dispatcher] ⚠️ Failed to publish container {cid} (attempt {retry_counts[cid]}/5). Retrying after 60s.")
+            if remove_cids:
+                queue = [x for x in queue if x.get("container_id") not in remove_cids]
+                save_and_push_queue(queue, f"processed {len(remove_cids)} due Reel(s) [skip ci]", removed_cids=remove_cids)
 
         if not queue:
             print("[Dispatcher] 🎉 All clips published! Queue empty. Exiting.")
@@ -181,6 +211,8 @@ def main():
         next_item = queue[0]
         scheduled_at = next_item.get("scheduled_at", 0)
         wait_seconds = max(0, int(scheduled_at - time.time()))
+        if had_transient_failure and wait_seconds < 60:
+            wait_seconds = 60
         elapsed_job = time.time() - start_time
 
         print(f"[Dispatcher] Pending queue: {len(queue)} clips.")

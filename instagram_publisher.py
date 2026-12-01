@@ -1071,7 +1071,7 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
         import datetime
         now_dt = datetime.datetime.now(datetime.timezone.utc)
         now_ts = now_dt.timestamp()
-        max_container_ttl_seconds = 23 * 3600  # Meta REELS containers expire at 24h; enforce 23h safety cap
+        max_container_ttl_seconds = 22.5 * 3600  # Meta REELS containers expire at 24h; enforce 22.5h safety cap
 
         latest_ig_ts = max(
             (
@@ -1131,10 +1131,10 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
         now_ts = time.time()
         for clip in req.clips:
             sched_at = clip.get('scheduled_at') or 0
-            if sched_at - now_ts > 23.5 * 3600:
+            if sched_at - now_ts > 23 * 3600:
                 raise HTTPException(
                     400,
-                    f"Clip '{clip.get('filename', 'Reel')}' is scheduled more than 23.5h ahead; Meta containers expire after 24h."
+                    f"Clip '{clip.get('filename', 'Reel')}' is scheduled more than 23h ahead; Meta containers expire after 24h."
                 )
 
         import publisher_scheduler

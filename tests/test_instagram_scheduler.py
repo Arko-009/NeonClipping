@@ -287,6 +287,15 @@ class InstagramSchedulerTests(unittest.TestCase):
         self.assertEqual(len(slept), 1)
         self.assertGreater(slept[0], 4 * 3600)
 
+    def test_dispatcher_drops_terminal_error_container_without_hot_loop(self):
+        post_err = MagicMock(status_code=400, text='{"error":{"message":"Media upload failed","error_subcode":2207032}}')
+        status_err = MagicMock(status_code=200)
+        status_err.json.return_value = {"id": "c_bad", "status_code": "ERROR", "status": "Error: 2207032"}
+        with patch("scripts.dispatch_instagram.requests.post", return_value=post_err), \
+             patch("scripts.dispatch_instagram.requests.get", return_value=status_err):
+            ok = dispatch_instagram.publish_container("c_bad", "u1", "tok", {"scheduled_time_str": "Now"})
+        self.assertTrue(ok)
+
 
 if __name__ == "__main__":
     unittest.main()
