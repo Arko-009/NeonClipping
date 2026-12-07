@@ -64,20 +64,106 @@ def profile_weights(weights,profile='balanced'):
     for key,value in factors.items():out[key]=out.get(key,0)*value
     return out
 
-def transcript_candidates(words,duration,length,count,focus=''):
-    if not words or count<1:return []
-    count=max(1,min(30,count));length=min(length,duration);out=[]
-    markers=re.compile(r'\b(but|actually|instead|why|how|because|wait|wrong|mistake|never|finally|imagine|secret|lekin|kyun|kaise|galti|pata|achanak)\b',re.I)
+_COMEDY_CUES = re.compile(
+    r'\b(but|actually|instead|why|how|because|wait|wrong|mistake|never|finally|imagine|secret|except|until|seriously|bruh|bro|nah|no way|haha+|lmao|lol|wtf|roast|insult|'
+    r'lekin|kyun|kaise|galti|pata|achanak|abe|oye|bhai|kya|matlab|sach|bakwas|chal|tereko|tu|tera|pagal|saale|chup|oh teri)\b',
+    re.I,
+)
+
+
+def dialogue_turns(words, pause_gap=0.75):
+    """Group timestamped words into natural speaker turns/beats split on pauses, sentences, or long runs."""
+    if not words:
+        return []
+    turns = []
+    cur = []
+    for w in words:
+        if cur:
+            gap = float(w.get('start', 0)) - float(cur[-1].get('end', cur[-1].get('start', 0)))
+            span = float(cur[-1].get('end', cur[-1]['start'])) - float(cur[0]['start'])
+            ended = str(cur[-1].get('text', '')).rstrip()[-1:] in '.?!।…'
+            if gap >= pause_gap or (ended and len(cur) >= 3) or len(cur) >= 24 or span >= 14.0:
+                turns.append({
+                    'start': float(cur[0]['start']),
+                    'end': float(cur[-1].get('end', cur[-1]['start'] + 0.3)),
+                    'words': cur,
+                    'text': ' '.join(str(x.get('text', '')).strip() for x in cur).strip(),
+                })
+                cur = []
+        cur.append(w)
+    if cur:
+        turns.append({
+            'start': float(cur[0]['start']),
+            'end': float(cur[-1].get('end', cur[-1]['start'] + 0.3)),
+            'words': cur,
+            'text': ' '.join(str(x.get('text', '')).strip() for x in cur).strip(),
+        })
+    return turns
+
+
+def turn_comedy_score(turn, prev_turn=None, focus=''):
+    """Score a turn for setup->punchline, roast/savage reply, or curiosity hooks."""
+    txt = turn['text']
+    s = len(_COMEDY_CUES.findall(txt)) + 0.8 * txt.count('?') + 0.5 * txt.count('!')
+    if prev_turn:
+        ptxt = prev_turn['text']
+        # Question/setup followed closely by a punchy retort = classic comedy/roast arc
+        gap = max(0.0, turn['start'] - prev_turn['end'])
+        if ('?' in ptxt or len(ptxt.split()) >= 5) and gap <= 2.2:
+            if _COMEDY_CUES.search(txt) or '!' in txt or len(txt.split()) <= 12:
+                s += 2.2
+    if focus:
+        s += 8.0 * focus_match(focus, txt)
+    return s
+
+
+def transcript_candidates(words, duration, length, count, focus='', min_len=None):
+    if not words or count < 1:
+        return []
+    count = max(1, min(30, count))
+    length = min(float(length), float(duration))
+    eff_min = min(length * 0.65, max(8.0, float(min_len))) if min_len else length * 0.65
+    turns = dialogue_turns(words)
+    out = []
     for bucket in range(count):
-        a=duration*bucket/count;b=duration*(bucket+1)/count
-        positions=[i for i,word in enumerate(words) if a<=word['start']<b]
-        if not positions:continue
-        def merit(index):
-            text=' '.join(w['text'] for w in words[index:index+30]);return len(markers.findall(text))+.7*text.count('?')+.3*text.count('!')+8*focus_match(focus,text)
-        index=max(positions,key=merit);start=max(0,min(words[index]['start']-.3,duration-length));end=min(duration,start+length)
-        visible=[w for w in words if start<=w['start']<end]
-        if len(visible)<8:continue
-        out.append({'start':round(start,2),'end':round(end,2),'title':'Dialogue candidate','score':0,'reason':'Transcript-led candidate: review story, joke, opinion or insight','status':'done','proposal_kind':'dialogue','features':{}})
+        a = duration * bucket / count
+        b = duration * (bucket + 1) / count
+        in_bucket = [idx for idx, t in enumerate(turns) if a <= t['start'] < b]
+        if not in_bucket:
+            continue
+        best_i = max(in_bucket, key=lambda idx: turn_comedy_score(turns[idx], turns[idx - 1] if idx > 0 else None, focus))
+        # Expand backward to include 1-2 setup turns and stop cleanly at a payoff turn inside [eff_min, length]
+        lo_i = best_i
+        hi_i = best_i
+        while lo_i > 0 and (turns[hi_i]['end'] - turns[lo_i - 1]['start']) <= length * 0.85 and (best_i - lo_i) < 2:
+            lo_i -= 1
+        while hi_i + 1 < len(turns) and (turns[hi_i + 1]['end'] - turns[lo_i]['start']) <= length:
+            hi_i += 1
+        while lo_i > 0 and (turns[hi_i]['end'] - turns[lo_i]['start']) < eff_min and (turns[hi_i]['end'] - turns[lo_i - 1]['start']) <= length:
+            lo_i -= 1
+
+        start = max(0.0, turns[lo_i]['start'] - 0.25)
+        natural_end = turns[hi_i]['end'] + 0.7
+        if natural_end - start < eff_min:
+            natural_end = min(duration, start + length)
+        if natural_end - start > length:
+            natural_end = start + length
+        end = min(duration, max(start + 1.0, natural_end))
+        if end - start < eff_min and start > 0:
+            start = max(0.0, end - length)
+        visible = [w for w in words if start <= w['start'] < end]
+        if len(visible) < 8:
+            continue
+        out.append({
+            'start': round(start, 2),
+            'end': round(end, 2),
+            'title': 'Dialogue candidate',
+            'score': 0,
+            'reason': 'Transcript-led story beat: setup to payoff',
+            'status': 'done',
+            'proposal_kind': 'dialogue',
+            'features': {},
+        })
     return out
 
 def select(clips,count,profile='balanced'):
