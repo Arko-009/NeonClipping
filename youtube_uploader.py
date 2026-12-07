@@ -1,8 +1,11 @@
 import os
+import re
 import json
+import hashlib
 import socket
 import time
 import threading
+import datetime
 from pathlib import Path
 import httplib2
 import requests as _requests
@@ -15,6 +18,242 @@ from googleapiclient.http import MediaFileUpload
 from googleapiclient.errors import HttpError
 from fastapi import HTTPException
 from pydantic import BaseModel
+
+_ACRONYMS = {"GTA", "GTAV", "GTA5", "GTA6", "PS5", "PS4", "PC", "HD", "4K", "60FPS", "FPS", "OP", "NPC", "RP", "IRL", "DLC", "VS", "UI", "AI", "VIP", "RP", "TV"}
+_TITLE_STOPWORDS = {"the", "a", "an", "in", "on", "at", "to", "of", "for", "with", "this", "that", "from", "into", "about", "when", "his", "her", "he", "she", "they", "him", "bro", "gta", "shorts", "short", "clip", "clips", "moment", "moments", "run", "wild", "chaos", "insane", "close", "call", "epic", "action", "scenes", "video"}
+_DEFAULT_YT_POLICY = {
+    "paused_until": 0,
+    "pause_reason": "",
+    "daily_cap": 2,
+    "min_gap_hours": 6.0,
+    "min_clip_size_mb": 4.5,
+    "jitter_minutes": True,
+}
+
+
+def get_youtube_policy(root_dir: Path) -> dict:
+    policy_file = root_dir / "data" / "youtube_policy.json"
+    policy = dict(_DEFAULT_YT_POLICY)
+    if policy_file.exists():
+        try:
+            loaded = json.loads(policy_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                policy.update(loaded)
+        except Exception:
+            pass
+    return policy
+
+
+def save_youtube_policy(root_dir: Path, policy: dict) -> dict:
+    data_dir = root_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    merged = {**_DEFAULT_YT_POLICY, **policy}
+    (data_dir / "youtube_policy.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return merged
+
+
+def get_cooldown_status(root_dir: Path, now_ts: float = None) -> dict:
+    policy = get_youtube_policy(root_dir)
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    paused_until = float(policy.get("paused_until") or 0)
+    active = paused_until > now_ts
+    until_str = ""
+    if active:
+        until_dt = datetime.datetime.fromtimestamp(paused_until).astimezone()
+        until_str = until_dt.strftime("%b %d, %I:%M %p")
+    return {
+        "active": active,
+        "paused_until": paused_until if active else 0,
+        "until_str": until_str,
+        "remaining_seconds": max(0, int(paused_until - now_ts)),
+        "reason": str(policy.get("pause_reason") or "") if active else "",
+        "policy": policy,
+    }
+
+
+def sanitize_youtube_title(raw_title: str) -> str:
+    """Clean repetitive batch numbering (#39, 16x), double #shorts, and shouting caps."""
+    text = str(raw_title or "").strip()
+    if " - " in text:
+        head, tail = text.rsplit(" - ", 1)
+        if re.fullmatch(r"[0-9a-fA-F]{6}", tail.strip()):
+            text = head.strip()
+    text = re.sub(r"#shorts\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*#\d+[a-zA-Z]?\b", "", text)
+    text = re.sub(r"\b\d+[xX]\b", "", text)
+    text = re.sub(r"\s{2,}", " ", text).strip(" |·-")
+
+    alpha = [c for c in text if c.isalpha()]
+    if alpha and sum(1 for c in alpha if c.isupper()) / len(alpha) >= 0.7:
+        words = []
+        for idx, tok in enumerate(text.split()):
+            bare = re.sub(r"[^A-Za-z0-9]", "", tok).upper()
+            if bare in _ACRONYMS:
+                words.append(tok.upper())
+            elif idx == 0:
+                words.append(tok.capitalize())
+            else:
+                words.append(tok.lower())
+        text = " ".join(words)
+
+    if not text or len(text) < 3:
+        text = "Unbelievable gaming highlight"
+    if len(text) > 90:
+        text = text[:90].rsplit(" ", 1)[0].rstrip(" ,.;:-")
+    return f"{text} #shorts"[:100]
+
+
+def normalize_title_key(title: str) -> tuple:
+    cleaned = re.sub(r"#shorts\b", "", str(title or ""), flags=re.IGNORECASE)
+    cleaned = re.sub(r"#\d+[a-zA-Z]?\b", "", cleaned)
+    cleaned = re.sub(r"[^a-zA-Z0-9\s]", " ", cleaned).lower()
+    tokens = [w for w in cleaned.split() if not w.isdigit()]
+    core = {w for w in tokens if w not in _TITLE_STOPWORDS and len(w) > 1}
+    return " ".join(tokens), core
+
+
+def is_duplicate_youtube_title(title: str, existing_titles: list) -> bool:
+    canon, core = normalize_title_key(title)
+    if not canon:
+        return False
+    toks = set(canon.split())
+    for prev in existing_titles:
+        p_canon, p_core = normalize_title_key(prev)
+        if not p_canon:
+            continue
+        if canon == p_canon:
+            return True
+        if core and p_core:
+            inter = len(core & p_core)
+            union = len(core | p_core)
+            if union and (inter / union) >= 0.72:
+                return True
+        p_toks = set(p_canon.split())
+        if toks and p_toks and (len(toks & p_toks) / len(toks | p_toks)) >= 0.80:
+            return True
+    return False
+
+
+def _clip_data_meta(data_dir: Path, filename: str) -> dict:
+    stem = Path(filename).stem
+    if " - " not in stem:
+        return {}
+    short_id = stem.rsplit(" - ", 1)[1].strip()
+    for candidate in data_dir.glob(f"{short_id}*.json"):
+        if candidate.name.endswith((".state.json", ".request.json", ".words.json")):
+            continue
+        try:
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def _extract_transcript_text(filename: str, saved_dir: Path, data_dir: Path) -> str:
+    try:
+        from instagram_publisher import extract_clip_transcript
+        txt = extract_clip_transcript(filename, saved_dir, data_dir)
+        if txt:
+            return txt
+    except Exception:
+        pass
+    meta = _clip_data_meta(data_dir, filename)
+    words = (meta.get("settings") or {}).get("words") or []
+    return " ".join(str(w.get("text", "")).strip() for w in words if w.get("text")).strip()
+
+
+def build_youtube_metadata(root_dir: Path, saved_dir: Path, filename: str, raw_title: str = None) -> dict:
+    """Build clean human title, unique transcript-grounded description, and topic tags (no bot footer)."""
+    title = sanitize_youtube_title(raw_title or Path(filename).stem)
+    base_title = re.sub(r"\s*#shorts\b", "", title, flags=re.IGNORECASE).strip()
+    data_dir = root_dir / "data"
+    transcript = _extract_transcript_text(filename, saved_dir, data_dir)
+
+    lower_all = f"{base_title} {transcript}".lower()
+    hashtags = ["#shorts"]
+    tags = ["shorts"]
+    if "gta 6" in lower_all or "gta6" in lower_all or "leonida" in lower_all or "lucia" in lower_all:
+        hashtags.append("#gta6")
+        tags.extend(["gta6", "grandtheftauto6"])
+    elif "gta 5" in lower_all or "gta5" in lower_all or "mega ramp" in lower_all:
+        hashtags.append("#gta5")
+        tags.extend(["gta5", "gtav"])
+    if any(k in lower_all for k in ("carry", "carryislive", "carryminati")):
+        tags.append("carryislive")
+    if any(k in lower_all for k in ("roast", "insult", "funny", "lol", "bro", "sold", "refund")):
+        hashtags.append("#gamingcomedy")
+        tags.extend(["funny", "comedy"])
+    else:
+        hashtags.append("#gaming")
+        tags.append("gaming")
+
+    _, core_tokens = normalize_title_key(base_title)
+    for w in sorted(core_tokens):
+        if w not in tags and len(tags) < 7:
+            tags.append(w)
+
+    snippet = ""
+    if transcript:
+        words = transcript.split()
+        snippet = " ".join(words[:24]).strip()
+        if len(words) > 24:
+            snippet += "..."
+
+    idx = int(hashlib.md5(filename.encode("utf-8")).hexdigest()[:6], 16) % 4
+    if snippet:
+        openers = [
+            f"{base_title}\n\n\"{snippet}\"",
+            f"{base_title} — {snippet}",
+            f"{snippet}\n\n({base_title})",
+            f"{base_title}\n\nClip moment: {snippet}",
+        ]
+        body_desc = openers[idx]
+    else:
+        fallbacks = [
+            f"{base_title}",
+            f"{base_title} — wild in-game moment.",
+            f"Caught this live: {base_title}.",
+            f"How did that happen? {base_title}.",
+        ]
+        body_desc = fallbacks[idx]
+
+    description = f"{body_desc}\n\n{' '.join(hashtags[:3])}"[:5000]
+    return {"title": title, "description": description, "tags": tags}
+
+
+def _score_clip_for_youtube(path: Path, data_dir: Path, raw_title: str) -> float:
+    """Prefer facecam + spoken-dialogue clips over silent gameplay or tiny static scenes."""
+    size_mb = path.stat().st_size / (1024 * 1024)
+    meta = _clip_data_meta(data_dir, path.name)
+    settings = meta.get("settings") or {}
+    result = meta.get("result") or {}
+    layout = str(settings.get("layout") or "").lower()
+    cap_words = int(result.get("caption_words") or len(settings.get("words") or []))
+    features = settings.get("features") or {}
+    llm = float(features.get("llm") or 0.5)
+
+    score = 0.0
+    if layout in ("stack", "bottom", "side", "circle") or layout.startswith("pip_"):
+        score += 40.0
+    if cap_words >= 8:
+        score += 30.0
+    elif cap_words > 0:
+        score += 12.0
+    elif _extract_transcript_text(path.name, path.parent, data_dir):
+        score += 20.0
+    score += 20.0 * max(0.0, min(1.0, llm))
+    # Slight boost for comedy/dialogue titles over generic ramp runs
+    if re.search(r"#\d+", raw_title):
+        score -= 10.0
+    if 8.0 <= size_mb <= 55.0:
+        score += 5.0
+    return score
+
+
+def _slot_jitter_minutes(seed_key: str) -> int:
+    return 7 + (int(hashlib.md5(seed_key.encode("utf-8")).hexdigest()[:6], 16) % 17)
 
 _LOCAL_PROXY_HOST = '127.0.0.1'
 _LOCAL_PROXY_PORT = 18888
@@ -237,12 +476,10 @@ def execute_batch_upload(batch_id: str, root_dir: Path, saved_dir: Path, clip_pl
                 continue
 
             raw_title = plan.get('title') or video_path.stem
-            if ' - ' in raw_title:
-                raw_title = raw_title.rsplit(' - ', 1)[0]
-            title = f"{raw_title} #shorts"[:100]
-
-            description = f"{raw_title}\n\nAuto-scheduled with NeonClipping #shorts #gaming #gta6"
-            tags = ["shorts", "gaming", "neonclipping", "clips", "gta6"]
+            meta = build_youtube_metadata(root_dir, saved_dir, filename, raw_title)
+            title = meta['title']
+            description = plan.get('description') or meta['description']
+            tags = plan.get('tags') or meta['tags']
 
             status_body = {
                 'privacyStatus': 'private',
@@ -366,6 +603,35 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
         tags: list = None
         privacy: str = "public"
         publish_at: str = None
+        force: bool = False
+
+    class CooldownReq(BaseModel):
+        days: float = None
+        reason: str = ""
+        daily_cap: int = None
+        min_gap_hours: float = None
+        clear: bool = False
+
+    @app.get('/youtube/cooldown')
+    def yt_get_cooldown():
+        return get_cooldown_status(ROOT_DIR)
+
+    @app.post('/youtube/cooldown')
+    def yt_set_cooldown(req: CooldownReq):
+        policy = get_youtube_policy(ROOT_DIR)
+        if req.clear:
+            policy['paused_until'] = 0
+            policy['pause_reason'] = ''
+        else:
+            if req.days is not None:
+                policy['paused_until'] = time.time() + max(0.0, float(req.days)) * 86400.0
+                policy['pause_reason'] = req.reason or f"Recovery cooldown ({req.days:g} days)"
+            if req.daily_cap is not None:
+                policy['daily_cap'] = max(1, min(6, int(req.daily_cap)))
+            if req.min_gap_hours is not None:
+                policy['min_gap_hours'] = max(1.0, min(24.0, float(req.min_gap_hours)))
+        save_youtube_policy(ROOT_DIR, policy)
+        return get_cooldown_status(ROOT_DIR)
 
     @app.get('/youtube/status')
     def yt_status():
@@ -435,6 +701,10 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
 
     @app.post('/youtube/upload')
     def yt_upload(req: UploadReq):
+        cooldown = get_cooldown_status(ROOT_DIR)
+        if cooldown['active'] and not req.force:
+            raise HTTPException(400, f"YouTube cooldown active until {cooldown['until_str']}: {cooldown['reason']}")
+
         target = (SAVED_DIR / req.filename).resolve()
         if not target.exists() or not target.is_file():
             raise HTTPException(404, "Saved clip file not found")
@@ -443,17 +713,10 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
         if not creds or not creds.valid:
             raise HTTPException(401, "YouTube account not connected. Please connect first.")
 
-        stem = target.stem
-        raw_title = req.title or stem
-        if ' - ' in raw_title:
-            raw_title = raw_title.rsplit(' - ', 1)[0]
-
-        title = f"{raw_title} #shorts"
-        if len(title) > 100:
-            title = title[:92] + " #shorts"
-
-        description = req.description or f"{raw_title}\n\nClipped and edited with NeonClipping #shorts #gaming #gta6"
-        tags = req.tags or ["shorts", "gaming", "neonclipping", "clips", "gta6"]
+        meta = build_youtube_metadata(ROOT_DIR, SAVED_DIR, req.filename, req.title or target.stem)
+        title = meta['title']
+        description = req.description or meta['description']
+        tags = req.tags or meta['tags']
         privacy = req.privacy if req.privacy in ('public', 'unlisted', 'private') else 'public'
 
         import uuid
@@ -489,49 +752,73 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
 
     class BatchScheduleReq(BaseModel):
         clips: list
+        force: bool = False
 
     @app.get('/youtube/auto-schedule-preview')
-    def auto_schedule_preview(gap_hours: float = 2.0, count: int = 5):
+    def auto_schedule_preview(gap_hours: float = 6.0, count: int = 2):
         import publisher_scheduler
         quota = publisher_scheduler.scheduler.get_youtube_quota()
         remaining_slots = quota.get('remaining', 0)
+        cooldown = get_cooldown_status(ROOT_DIR)
+        policy = cooldown['policy']
 
         data = publisher_scheduler.scheduler._load_data()
+        data_dir = ROOT_DIR / 'data'
         posted = set()
-        for x in data.get('history', []):
+        existing_titles = []
+        for x in data.get('history', []) + data.get('scheduled', []):
             if x.get('platform') == 'youtube':
-                posted.add(x.get('video_filename'))
-        for x in data.get('scheduled', []):
-            if x.get('platform') == 'youtube':
-                posted.add(x.get('video_filename'))
+                if x.get('video_filename'):
+                    posted.add(x.get('video_filename'))
+                if x.get('title'):
+                    existing_titles.append(x.get('title'))
 
-        unposted = []
+        min_bytes = int(float(policy.get('min_clip_size_mb', 4.5)) * 1024 * 1024)
+        ranked = []
         for p in SAVED_DIR.glob('*.mp4'):
             if p.name.startswith('_') or p.name in posted:
                 continue
             st = p.stat()
+            if st.st_size < min_bytes:
+                continue
             stem = p.stem
             raw_title = stem.rsplit(' - ', 1)[0] if ' - ' in stem else stem
-            unposted.append({
+            clean_title = sanitize_youtube_title(raw_title)
+            if is_duplicate_youtube_title(clean_title, existing_titles):
+                continue
+            q_score = _score_clip_for_youtube(p, data_dir, raw_title)
+            ranked.append({
                 'filename': p.name,
-                'title': raw_title,
+                'title': re.sub(r'\s*#shorts\b', '', clean_title, flags=re.IGNORECASE).strip(),
+                'clean_title': clean_title,
                 'size_bytes': st.st_size,
-                'created': st.st_mtime
+                'created': st.st_mtime,
+                'quality_score': round(q_score, 1),
             })
 
-        unposted.sort(key=lambda x: x['created'], reverse=True)
-        max_to_schedule = min(remaining_slots, len(unposted), count)
+        ranked.sort(key=lambda x: (x['quality_score'], x['created']), reverse=True)
+        unique_unposted = []
+        chosen_titles = list(existing_titles)
+        for cand in ranked:
+            if is_duplicate_youtube_title(cand['clean_title'], chosen_titles):
+                continue
+            chosen_titles.append(cand['clean_title'])
+            unique_unposted.append(cand)
+
+        daily_cap = max(1, min(6, int(policy.get('daily_cap', 2))))
+        effective_gap = max(float(gap_hours), float(policy.get('min_gap_hours', 6.0)))
+        max_to_schedule = 0 if cooldown['active'] else min(remaining_slots, daily_cap, len(unique_unposted), count)
 
         planned = []
-        import datetime
         now_dt = datetime.datetime.now(datetime.timezone.utc)
-        start_dt = (now_dt + datetime.timedelta(hours=gap_hours)).replace(minute=0, second=0, microsecond=0)
+        start_dt = (now_dt + datetime.timedelta(hours=effective_gap)).replace(minute=0, second=0, microsecond=0)
         if (start_dt - now_dt).total_seconds() < 3600:
             start_dt += datetime.timedelta(hours=1)
 
         for i in range(max_to_schedule):
-            clip = unposted[i]
-            target_dt = start_dt + datetime.timedelta(hours=i * gap_hours)
+            clip = unique_unposted[i]
+            jitter = _slot_jitter_minutes(clip['filename']) if policy.get('jitter_minutes', True) else 0
+            target_dt = start_dt + datetime.timedelta(hours=i * effective_gap, minutes=jitter)
             target_iso = target_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
             local_dt = target_dt.astimezone()
             local_str = local_dt.strftime('%b %d, %I:%M %p')
@@ -542,15 +829,22 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
                 'filename': clip['filename'],
                 'title': clip['title'],
                 'size_mb': size_mb,
+                'quality_score': clip['quality_score'],
                 'publish_at': target_iso,
                 'publish_at_local': local_str
             })
 
         return {
             'quota': quota,
-            'can_schedule': remaining_slots > 0 and len(unposted) > 0,
+            'cooldown_active': cooldown['active'],
+            'cooldown_until': cooldown['paused_until'],
+            'cooldown_until_str': cooldown['until_str'],
+            'cooldown_reason': cooldown['reason'],
+            'daily_cap': daily_cap,
+            'effective_gap_hours': effective_gap,
+            'can_schedule': (not cooldown['active']) and remaining_slots > 0 and len(planned) > 0,
             'remaining_quota': remaining_slots,
-            'unposted_total': len(unposted),
+            'unposted_total': len(unique_unposted),
             'count': len(planned),
             'clips': planned
         }
@@ -559,6 +853,13 @@ def attach(app, ROOT_DIR: Path, SAVED_DIR: Path):
     def auto_schedule_batch(req: BatchScheduleReq):
         if not req.clips:
             raise HTTPException(400, "No clips provided for batch schedule")
+
+        cooldown = get_cooldown_status(ROOT_DIR)
+        if cooldown['active'] and not req.force:
+            raise HTTPException(
+                400,
+                f"YouTube upload cooldown is active until {cooldown['until_str']} ({cooldown['reason']}). Clear cooldown first to upload."
+            )
 
         import publisher_scheduler
         quota = publisher_scheduler.scheduler.get_youtube_quota()

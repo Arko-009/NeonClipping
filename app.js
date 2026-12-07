@@ -351,15 +351,17 @@ window.loadBatchPreview = async function(gapHours = 2) {
   if (!res.can_schedule || !res.clips?.length) {
    const empty = document.createElement('div');
    empty.className = 'empty-queue-msg';
-   if (res.remaining_quota === 0) {
+   if (res.cooldown_active) {
+    empty.textContent = `⏸ YouTube 1-week recovery cooldown is active until ${res.cooldown_until_str}. (${res.cooldown_reason || 'Clearing Shorts Feed throttle'})`;
+   } else if (res.remaining_quota === 0) {
     empty.textContent = 'Daily upload quota is full (0/6 remaining today). Quota resets at 1:30 PM IST.';
    } else {
-    empty.textContent = 'All clips in your Saved folder have already been uploaded or scheduled!';
+    empty.textContent = 'All unique high-retention clips in Saved have already been uploaded or scheduled!';
    }
    list.append(empty);
    if (submitBtn) {
     submitBtn.disabled = true;
-    submitBtn.textContent = 'No Clips to Schedule';
+    submitBtn.textContent = res.cooldown_active ? '⏸ Cooldown Active' : 'No Clips to Schedule';
    }
    return;
   }
@@ -895,15 +897,19 @@ async function refreshSaved(){
    const autoBtn = $('yt-auto-schedule-btn');
    const autoText = $('yt-auto-schedule-text');
    if (autoBtn && autoText && preview) {
-    if (preview.can_schedule && preview.count > 0) {
+    if (preview.cooldown_active) {
+     autoBtn.disabled = true;
+     autoText.textContent = `⏸ YouTube Cooldown Until ${preview.cooldown_until_str || 'Recovery Ends'}`;
+    } else if (preview.can_schedule && preview.count > 0) {
      autoBtn.disabled = false;
-     autoText.textContent = `⚡ Auto-Schedule Top ${preview.count} Shorts (2h Gap)`;
+     const g = preview.effective_gap_hours || 6;
+     autoText.textContent = `⚡ Auto-Schedule Top ${preview.count} Shorts (${g}h Gap · Safe Mode)`;
     } else if (preview.remaining_quota === 0) {
      autoBtn.disabled = true;
      autoText.textContent = '⏳ Daily Quota Full (6/6 used) · Resets 1:30 PM IST';
     } else {
      autoBtn.disabled = true;
-     autoText.textContent = '✔ All Saved Clips Already Scheduled';
+     autoText.textContent = '✔ All Unique Saved Clips Already Scheduled';
     }
    }
 

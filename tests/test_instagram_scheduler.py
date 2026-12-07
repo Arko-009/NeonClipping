@@ -18,12 +18,13 @@ from publisher_scheduler import PublisherScheduler
 
 class InstagramSchedulerTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.data_dir = Path(self.tmp.name) / "data"
         self.saved_dir = Path(self.tmp.name) / "Saved"
         self.saved_dir.mkdir(parents=True, exist_ok=True)
-        self.sched = PublisherScheduler(data_dir=self.data_dir, saved_dir=self.saved_dir)
+        with patch.object(PublisherScheduler, "_background_poll"):
+            self.sched = PublisherScheduler(data_dir=self.data_dir, saved_dir=self.saved_dir)
         self.sched._worker_running = False
         self.addCleanup(setattr, self.sched, "_worker_running", False)
 
@@ -295,6 +296,97 @@ class InstagramSchedulerTests(unittest.TestCase):
              patch("scripts.dispatch_instagram.requests.get", return_value=status_err):
             ok = dispatch_instagram.publish_container("c_bad", "u1", "tok", {"scheduled_time_str": "Now"})
         self.assertTrue(ok)
+
+    def test_youtube_title_sanitization_and_duplicate_suppression(self):
+        # Numbered batch tags (#39, 16x), double #shorts, and shouting caps should be normalized cleanly
+        cleaned = youtube_uploader.sanitize_youtube_title("LEONIDA STREET CHAOS CLOSE CALL #39 #shorts - ab12cd")
+        self.assertEqual(cleaned, "Leonida street chaos close call #shorts")
+
+        cleaned_acronyms = youtube_uploader.sanitize_youtube_title("GTA 6 PS5 4K 16x OP MOMENT #54x")
+        self.assertEqual(cleaned_acronyms, "GTA 6 PS5 4K OP moment #shorts")
+
+        # Exact & near-duplicate detection ignoring batch numbering / stopword filler
+        existing = ["Bro lost keys in his OWN pocket #shorts", "GTA 6 1 Hour Free Roam Close Call #39 #shorts"]
+        self.assertTrue(youtube_uploader.is_duplicate_youtube_title("Bro lost keys in his own pocket #18 #shorts", existing))
+        self.assertTrue(youtube_uploader.is_duplicate_youtube_title("GTA 6 1 Hour Free Roam Chaos Run #45", existing))
+        self.assertFalse(youtube_uploader.is_duplicate_youtube_title("Dolores slithered out of the tank", existing))
+
+    def test_youtube_metadata_removes_bot_signature_and_uses_transcript(self):
+        root = Path(self.tmp.name)
+        (root / "data").mkdir(parents=True, exist_ok=True)
+        clip_name = "Bro expected a refund - 13e9c1.mp4"
+        (self.saved_dir / clip_name).write_bytes(b"video" * 1000)
+        (self.saved_dir / "Bro expected a refund - 13e9c1.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:03,000\nGive me back my money right now man\n",
+            encoding="utf-8",
+        )
+        meta = youtube_uploader.build_youtube_metadata(root, self.saved_dir, clip_name)
+        self.assertEqual(meta["title"], "Bro expected a refund #shorts")
+        self.assertNotIn("Auto-scheduled with NeonClipping", meta["description"])
+        self.assertIn("Give me back my money right now man", meta["description"])
+        self.assertNotIn("neonclipping", meta["tags"])
+        self.assertIn("refund", meta["tags"])
+
+    def test_youtube_preview_prioritizes_facecam_dialogue_respects_cap_and_cooldown(self):
+        root = Path(self.tmp.name)
+        data_dir = root / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+
+        # Tiny < 4.5MB clip should be filtered out, silent game clip ranked below facecam+dialogue
+        tiny = self.saved_dir / "Pause menu static - aaa111.mp4"
+        tiny.write_bytes(b"x" * (2 * 1024 * 1024))
+
+        silent = self.saved_dir / "GTA 6 silent ramp - bbb222.mp4"
+        silent.write_bytes(b"x" * (6 * 1024 * 1024))
+        (data_dir / "bbb222111.json").write_text(json.dumps({"settings": {"layout": "game", "words": []}, "result": {"caption_words": 0}}), encoding="utf-8")
+
+        facecam = self.saved_dir / "Carry funny reaction - ccc333.mp4"
+        facecam.write_bytes(b"x" * (6 * 1024 * 1024))
+        (data_dir / "ccc333111.json").write_text(json.dumps({"settings": {"layout": "stack", "words": [{"text": f"w{i}"} for i in range(12)]}, "result": {"caption_words": 12}}), encoding="utf-8")
+
+        extra = self.saved_dir / "Second comedy dialogue - ddd444.mp4"
+        extra.write_bytes(b"x" * (6 * 1024 * 1024))
+        (data_dir / "ddd444111.json").write_text(json.dumps({"settings": {"layout": "stack", "words": [{"text": f"x{i}"} for i in range(10)]}, "result": {"caption_words": 10}}), encoding="utf-8")
+
+        third = self.saved_dir / "Third unrelated clip - eee555.mp4"
+        third.write_bytes(b"x" * (6 * 1024 * 1024))
+
+        app = FastAPI()
+        orig_sched = publisher_scheduler.scheduler
+        publisher_scheduler.scheduler = self.sched
+        self.addCleanup(setattr, publisher_scheduler, "scheduler", orig_sched)
+        youtube_uploader.attach(app, root, self.saved_dir)
+        client = TestClient(app)
+
+        # Before cooldown: safe cap=2, min gap=6h, facecam+dialogue ranked #1, minute jitter applied
+        prev = client.get("/youtube/auto-schedule-preview?gap_hours=2&count=5").json()
+        self.assertFalse(prev["cooldown_active"])
+        self.assertTrue(prev["can_schedule"])
+        self.assertEqual(prev["count"], 2)
+        self.assertEqual(prev["effective_gap_hours"], 6.0)
+        picked_names = {c["filename"] for c in prev["clips"]}
+        self.assertEqual(picked_names, {"Carry funny reaction - ccc333.mp4", "Second comedy dialogue - ddd444.mp4"})
+        # Pause menu tiny clip excluded from unposted_total
+        self.assertNotIn("Pause menu static - aaa111.mp4", [c["filename"] for c in prev["clips"]])
+        # Jitter means publish_at is not on exact :00:00
+        self.assertFalse(prev["clips"][0]["publish_at"].endswith(":00:00Z"))
+
+        # Activate 7-day cooldown -> preview & batch & single upload blocked cleanly
+        cd = client.post("/youtube/cooldown", json={"days": 7, "reason": "Recovery pause"}).json()
+        self.assertTrue(cd["active"])
+        prev_cd = client.get("/youtube/auto-schedule-preview").json()
+        self.assertTrue(prev_cd["cooldown_active"])
+        self.assertFalse(prev_cd["can_schedule"])
+        self.assertEqual(prev_cd["count"], 0)
+
+        bad_batch = client.post("/youtube/auto-schedule-batch", json={"clips": [{"filename": facecam.name, "publish_at": "2026-12-15T10:00:00Z"}]})
+        self.assertEqual(bad_batch.status_code, 400)
+        bad_single = client.post("/youtube/upload", json={"filename": facecam.name})
+        self.assertEqual(bad_single.status_code, 400)
+
+        # Clearing cooldown re-enables preview cleanly
+        cleared = client.post("/youtube/cooldown", json={"clear": True}).json()
+        self.assertFalse(cleared["active"])
 
 
 if __name__ == "__main__":
