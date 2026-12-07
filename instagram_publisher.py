@@ -397,7 +397,7 @@ Reply ONLY with JSON:
                 hashtags_str = "#gamingmemes #funnyclips #reelsindia #gamerlife"
             
             if hook:
-                full_caption = f"{hook}\n\n{comment_bait}\n\n{hashtags_str}\n\n🔥 Created with NeonClipping Studio".strip()
+                full_caption = f"{hook}\n\n{comment_bait}\n\n{hashtags_str}".strip()
                 return {
                     'ok': True,
                     'caption': full_caption,
@@ -408,14 +408,17 @@ Reply ONLY with JSON:
     except Exception as e:
         logger.warning(f"Ollama viral caption generation fallback: {e}")
 
-    # Fallback template (100% resilient)
-    fallback_caption = f"Bro really thought this was a good idea 💀😭\n\nTag someone who needs to see this! 👇\n\n#gamingmemes #funnyreels #streamerclips #gaminglife #reelsindia\n\n🔥 Created with NeonClipping Studio"
+    # Varied fallback template using actual clip title (zero tool branding)
+    fb_hook = f"{clean_title} 💀"
+    fb_bait = "What would you do here? 👇"
+    fb_tags = "#gamingmemes #funnyreels #gaming #reels"
+    fallback_caption = f"{fb_hook}\n\n{fb_bait}\n\n{fb_tags}"
     return {
         'ok': True,
         'caption': fallback_caption,
-        'hook': "Bro really thought this was a good idea 💀😭",
-        'comment_bait': "Tag someone who needs to see this! 👇",
-        'hashtags': "#gamingmemes #funnyreels #streamerclips #gaminglife #reelsindia"
+        'hook': fb_hook,
+        'comment_bait': fb_bait,
+        'hashtags': fb_tags
     }
 
 def create_and_upload_reel_container(
@@ -438,7 +441,7 @@ def create_and_upload_reel_container(
     init_payload = {
         "media_type": "REELS",
         "upload_type": "resumable",
-        "caption": caption or "Created with NeonClipping Studio 🔥 #Shorts #Reels",
+        "caption": caption or "#gaming #reels #shorts",
         "share_to_feed": "true" if share_to_feed else "false",
         "access_token": token
     }
@@ -546,7 +549,7 @@ def execute_ig_publish(task_id: str, video_filename: str, caption: str, share_to
             ig_user_id=ig_user_id,
             token=token,
             video_path=final_video_path,
-            caption=caption or "Created with NeonClipping Studio 🔥 #Shorts #Reels",
+            caption=caption or f"{Path(filename).stem.rsplit(' - ', 1)[0]} #reels #gaming",
             share_to_feed=share_to_feed
         )
         task["container_id"] = container_id

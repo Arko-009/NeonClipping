@@ -576,7 +576,7 @@ function openYtUploadModal(c){
  currentYtClip=c;
  $('yt-modal-filename').textContent=c.filename;
  $('yt-title-input').value=(c.title?`${c.title} #shorts`:`${c.stem} #shorts`).slice(0,100);
- $('yt-desc-input').value=`${c.title||c.stem}\n\nCreated with NeonClipping.\n#shorts #gaming #gta6 #viral`;
+ $('yt-desc-input').value=`${c.title||c.stem}\n\n#shorts #gaming`;
  $('yt-privacy-select').value='public';
  $('yt-upload-progress-box').hidden=true;
  $('yt-upload-success-link').hidden=true;
@@ -767,7 +767,7 @@ function openIgUploadModal(c){
  currentIgClip=c;
  $('ig-modal-filename').textContent=c.filename;
  const rawTitle = (c.title || c.stem || '').replace(/ - [a-f0-9]+$/i, '');
- $('ig-caption-input').value=`${rawTitle}\n\n🔥 Created with NeonClipping Studio\n#gamingmemes #funnyreels #gamerlife #reelsindia`;
+ $('ig-caption-input').value=`${rawTitle}\n\n#gamingmemes #funnyreels #gamerlife #reels`;
  $('ig-share-feed-checkbox').checked=true;
  $('ig-upload-progress-box').hidden=true;
  $('ig-upload-success-link').hidden=true;

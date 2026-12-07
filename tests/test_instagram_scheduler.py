@@ -388,6 +388,14 @@ class InstagramSchedulerTests(unittest.TestCase):
         cleared = client.post("/youtube/cooldown", json={"clear": True}).json()
         self.assertFalse(cleared["active"])
 
+    def test_instagram_captions_have_no_tool_branding_or_static_clone(self):
+        with patch("instagram_publisher.urllib.request.urlopen", side_effect=OSError("ollama offline")):
+            c1 = instagram_publisher.generate_viral_caption("Carry funny reaction", "")
+            c2 = instagram_publisher.generate_viral_caption("Cop chase mayhem", "")
+        self.assertNotIn("neonclipping", c1["caption"].lower())
+        self.assertNotIn("created with", c1["caption"].lower())
+        self.assertNotEqual(c1["caption"], c2["caption"])
+
 
 if __name__ == "__main__":
     unittest.main()
